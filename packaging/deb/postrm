@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+case "$1" in
+  purge)
+    # Settings (with API keys) are kept on remove and deleted on purge. The installed certificate stays.
+    rm -rf /etc/certwarden-pull /etc/systemd/system/certwarden-pull.timer.d /etc/cron.d/certwarden-pull
+    rm -f /var/log/certwarden-pull.log /var/log/certwarden-pull.log.tmp
+    systemctl daemon-reload >/dev/null 2>&1 || true ;;
+esac
+exit 0

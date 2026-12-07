@@ -1,0 +1,21 @@
+certwarden-pull (2026.12.07) stable; urgency=medium
+
+  * First release of the generic Linux package, grown from the Proxmox-only
+    certwarden-pull: same settings, plus
+  * TARGET=files: write the certificate, key and/or a bundle file for any
+    service, with VALIDATE_COMMAND, RELOAD_COMMAND, rollback and an optional
+    check that VERIFY_PORT serves the new certificate. TARGET=proxmox keeps
+    the pvenode install.
+  * POST_COMMAND runs after every successful install, e.g. to restart other
+    services that serve the certificate.
+  * Scheduling with a systemd timer or cron (cron.d or BusyBox crontabs).
+  * config set KEY=- (or a bare KEY) asks for the value: hidden on a
+    terminal, otherwise one line from stdin, so keys stay out of shell
+    history (e.g. over ssh).
+  * API keys reach curl on stdin, never on its command line.
+  * Packages: deb, rpm, Arch and a tarball with install.sh; all
+    architecture-independent (x86_64, arm64, armhf, ...).
+  * An existing Proxmox config is upgraded in place (TARGET=proxmox).
+  * Licensed GPL-3.0-or-later.
+
+ -- Maxwell Luong <dev@allthingsengineering.io>  Mon, 07 Dec 2026 12:00:00 -0500

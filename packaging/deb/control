@@ -1,0 +1,16 @@
+Package: certwarden-pull
+Version: @VERSION@
+Architecture: all
+Maintainer: Maxwell Luong <dev@allthingsengineering.io>
+Depends: curl, openssl, ca-certificates
+Recommends: systemd | cron
+Section: admin
+Priority: optional
+Homepage: https://github.com/maxandcheeses/linux-certwarden-pull
+Description: Pull this host's TLS certificate from Cert Warden
+ Downloads the host's certificate and private key from a Cert Warden
+ server over HTTPS (one API key each), validates them (names, expiry,
+ key match) and installs them only when the certificate changed: as
+ files for any service (validate and reload commands, with rollback),
+ or on Proxmox VE with pvenode. Runs on a systemd timer or cron; every
+ setting is set with "certwarden-pull setup" or "certwarden-pull config set".

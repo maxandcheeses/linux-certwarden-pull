@@ -1,0 +1,12 @@
+[Unit]
+Description=Scheduled certificate pull from Cert Warden
+
+# The schedule is set by `certwarden-pull apply-schedule` in
+# /etc/systemd/system/certwarden-pull.timer.d/schedule.conf (OnCalendar, RandomizedDelaySec),
+# from SCHEDULE and RANDOM_DELAY in /etc/certwarden-pull/certwarden-pull.conf.
+# The timer is only enabled once the tool is configured and SCHEDULE is not "disabled".
+[Timer]
+Persistent=true
+
+[Install]
+WantedBy=timers.target

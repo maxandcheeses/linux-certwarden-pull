@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull this host's certificate from Cert Warden and install it if changed
+Documentation=man:certwarden-pull(8)
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+ConditionPathExists=/etc/certwarden-pull/certwarden-pull.conf
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/certwarden-pull run

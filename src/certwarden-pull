@@ -1,0 +1,601 @@
+#!/bin/bash
+# certwarden-pull - fetch this host's certificate from Cert Warden (HTTPS API, per-cert API keys), validate it
+# and install it if it changed: as files for any service (with validate/reload/rollback), or on Proxmox VE.
+#
+#   certwarden-pull run                  fetch, validate, install if changed (the timer/cron entry runs this)
+#   certwarden-pull test                 fetch + validate only, install nothing
+#   certwarden-pull status               config summary (no secrets), installed cert, schedule
+#   certwarden-pull setup                interactive config (API keys read hidden)
+#   certwarden-pull config [show]        print all settings (API keys shown as set/not set)
+#   certwarden-pull config set K=V ...   change settings; K=- (or just K) asks for the value: hidden on a
+#                                        terminal, otherwise one line from stdin
+#   certwarden-pull config reveal        print the saved API keys
+#   certwarden-pull install-files CERT KEY   install a local certificate + key the same way (no download)
+#   certwarden-pull log [N|clear]        show the last N log lines (default 50), or clear the log
+#   certwarden-pull apply-schedule       (re)write the systemd timer or cron entry from SCHEDULE
+#
+# Config: /etc/certwarden-pull/certwarden-pull.conf (override with CERTWARDEN_PULL_CONF)
+set -euo pipefail
+
+NAME=certwarden-pull
+VERSION=@VERSION@
+CONF=${CERTWARDEN_PULL_CONF:-/etc/$NAME/$NAME.conf}
+LOG_FILE=/var/log/$NAME.log
+LOG_MAX_LINES=1000
+if [ -d /run ] && [ -w /run ]; then LOCK=/run/$NAME.lock; else LOCK=/tmp/$NAME.lock; fi
+TIMER=$NAME.timer
+DROPIN_DIR=/etc/systemd/system/$TIMER.d
+DROPIN=$DROPIN_DIR/schedule.conf
+CRON_D=/etc/cron.d/$NAME
+CRONTABS=/etc/crontabs
+CRON_MARK="# $NAME-managed"
+BIN=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+# Every setting the config file may hold. Only these names are read; the file is parsed, never sourced.
+KEYS="CW_HOST CW_PORT CW_IP CW_PATH CW_CA_FILE NAMES CW_CERT CW_CERT_APIKEY CW_KEY CW_KEY_APIKEY MIN_VALID_HOURS"
+KEYS+=" TARGET CERT_FILE KEY_FILE BUNDLE_FILE FILE_OWNER KEY_MODE VALIDATE_COMMAND RELOAD_COMMAND VERIFY_PORT"
+KEYS+=" RESTART_PVEPROXY POST_COMMAND SCHEDULER SCHEDULE RANDOM_DELAY"
+SECRETS="CW_CERT_APIKEY CW_KEY_APIKEY"
+REQUIRED="CW_HOST CW_PORT NAMES CW_CERT CW_CERT_APIKEY CW_KEY_APIKEY TARGET"   # + target files, see conf_missing
+
+# Generic defaults only - nothing site-specific. Site values (host, IP, names, keys) have no default.
+CW_HOST="" CW_PORT=4055 CW_IP="" CW_PATH=/certwarden CW_CA_FILE=""
+NAMES="" CW_CERT="" CW_CERT_APIKEY="" CW_KEY="" CW_KEY_APIKEY=""
+MIN_VALID_HOURS=24
+TARGET=files
+CERT_FILE=/etc/ssl/$NAME/fullchain.pem KEY_FILE=/etc/ssl/$NAME/privkey.pem BUNDLE_FILE=""
+FILE_OWNER="" KEY_MODE=600
+VALIDATE_COMMAND="" RELOAD_COMMAND="" VERIFY_PORT=""
+RESTART_PVEPROXY=yes
+POST_COMMAND=""
+SCHEDULER=auto SCHEDULE=disabled RANDOM_DELAY=15min
+
+# ---------------------------------------------------------------- logging
+logq() {  # journal/syslog + own log file, no stdout
+  # Under systemd stdout already goes to the journal; calling logger too would log every line twice.
+  [ -n "${JOURNAL_STREAM:-}" ] || logger -t "$NAME" -- "$*" 2>/dev/null || true
+  { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+    if [ "$(wc -l < "$LOG_FILE")" -gt "$LOG_MAX_LINES" ]; then
+      tail -n "$LOG_MAX_LINES" "$LOG_FILE" > "$LOG_FILE.tmp" && mv -f "$LOG_FILE.tmp" "$LOG_FILE"
+    fi; } 2>/dev/null || true
+}
+QUIET=0
+log() { logq "$*"; [ "$QUIET" = 1 ] || echo "$*"; }
+die() { echo "$NAME: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- config
+read_conf() {
+  local line k v
+  [ -f "$CONF" ] || return 0
+  [ -r "$CONF" ] || die "cannot read $CONF (run as root)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*([A-Z_]+)=(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    if [[ $v =~ ^\"(.*)\"$ ]] || [[ $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
+    if is_key "$k"; then printf -v "$k" '%s' "$v"; fi
+  done < "$CONF"
+  return 0
+}
+
+is_key() { case " $KEYS " in *" $1 "*) return 0 ;; esac; return 1; }
+is_secret() { case " $SECRETS " in *" $1 "*) return 0 ;; esac; return 1; }
+key_name() { echo "${CW_KEY:-$CW_CERT}"; }   # private key name defaults to the certificate name
+
+write_conf() {
+  local k new dir; dir=$(dirname "$CONF")
+  mkdir -p "$dir"; chmod 700 "$dir" 2>/dev/null || true
+  new=$(umask 077; mktemp "$CONF.XXXXXX")
+  {
+    echo "# $NAME settings - edit with: $NAME setup | $NAME config set KEY=VALUE"
+    for k in $KEYS; do printf '%s="%s"\n' "$k" "${!k}"; done
+  } > "$new"
+  chmod 600 "$new"; mv -f "$new" "$CONF"
+}
+
+conf_missing() {
+  local k miss=""
+  for k in $REQUIRED; do [ -n "${!k}" ] || miss+=" $k"; done
+  if [ "$TARGET" = files ]; then
+    if [ -z "$CERT_FILE$KEY_FILE$BUNDLE_FILE" ]; then miss+=" CERT_FILE+KEY_FILE|BUNDLE_FILE"
+    elif [ -n "$CERT_FILE" ] && [ -z "$KEY_FILE" ]; then miss+=" KEY_FILE"
+    elif [ -z "$CERT_FILE" ] && [ -n "$KEY_FILE" ]; then miss+=" CERT_FILE"; fi
+  fi
+  echo "${miss# }"
+}
+
+require_conf() {
+  local miss; miss=$(conf_missing)
+  [ -z "$miss" ] || { log "ERROR not configured (missing: $miss) - run: $NAME setup"; exit 1; }
+}
+
+delay_seconds() {  # 0, 90, 90s, 15m, 15min, 1h -> seconds
+  [[ $1 =~ ^([0-9]{1,6})(s|sec|m|min|h)?$ ]] || return 1
+  case ${BASH_REMATCH[2]} in
+    m|min) echo $((BASH_REMATCH[1] * 60)) ;;
+    h) echo $((BASH_REMATCH[1] * 3600)) ;;
+    *) echo $((10#${BASH_REMATCH[1]})) ;;
+  esac
+}
+
+# The scheduler in use: systemd (timer + drop-in) when systemd is running, cron otherwise (or as set).
+sched_backend() {
+  case $SCHEDULER in
+    systemd|cron) echo "$SCHEDULER" ;;
+    *) if [ -d /run/systemd/system ]; then echo systemd; else echo cron; fi ;;
+  esac
+}
+
+cron_keyword() {  # keyword -> cron fields (same times as systemd's keywords)
+  case $1 in
+    hourly) echo "0 * * * *" ;; daily) echo "0 0 * * *" ;;
+    weekly) echo "0 0 * * 1" ;; monthly) echo "0 0 1 * *" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# validate <KEY> <value> : prints the cleaned value, or an error to stderr and returns 1
+validate() {
+  local k=$1 v=$2 n f out=() fields names
+  local host='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
+  local ident='[A-Za-z_][A-Za-z0-9_.-]*'
+  [[ $v != *[$'"\n']* ]] || { echo "$k: must not contain \" or newlines" >&2; return 1; }
+  case $k in
+    CW_HOST) [[ $v =~ $host ]] || { echo "CW_HOST: invalid host name" >&2; return 1; } ;;
+    CW_PORT|VERIFY_PORT)
+      { [ "$k" = VERIFY_PORT ] && [ -z "$v" ]; } \
+        || { [[ $v =~ ^[0-9]{1,5}$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ]; } \
+        || { echo "$k: 1-65535$([ "$k" = VERIFY_PORT ] && echo ' (blank = do not check)')" >&2; return 1; } ;;
+    CW_IP) [ -z "$v" ] || [[ $v =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || [[ $v =~ ^[0-9A-Fa-f:]+$ && $v == *:* ]] \
+             || { echo "CW_IP: blank or an IPv4/IPv6 address" >&2; return 1; } ;;
+    CW_PATH) [[ $v =~ ^(/[A-Za-z0-9._~-]+)*/?$ ]] || { echo "CW_PATH: e.g. /certwarden (or blank)" >&2; return 1; } ;;
+    CW_CA_FILE) [ -z "$v" ] || [ -f "$v" ] || { echo "CW_CA_FILE: file not found: $v" >&2; return 1; } ;;
+    NAMES)
+      read -ra names <<<"${v//,/ }"
+      [ ${#names[@]} -gt 0 ] || { echo "NAMES: at least one name is required" >&2; return 1; }
+      for n in "${names[@]}"; do
+        n=${n,,}; [[ ${n#\*.} =~ $host ]] || { echo "NAMES: invalid name: $n" >&2; return 1; }
+        out+=("$n")
+      done
+      v="${out[*]}" ;;
+    CW_CERT) [[ $v =~ ^[A-Za-z0-9._-]+$ ]] || { echo "CW_CERT: letters, digits, . _ -" >&2; return 1; } ;;
+    CW_KEY) [ -z "$v" ] || [[ $v =~ ^[A-Za-z0-9._-]+$ ]] || { echo "CW_KEY: letters, digits, . _ - (blank = certificate name)" >&2; return 1; } ;;
+    CW_CERT_APIKEY|CW_KEY_APIKEY) [[ $v =~ ^[[:graph:]]+$ ]] || { echo "$k: must not be empty or contain spaces" >&2; return 1; } ;;
+    MIN_VALID_HOURS) [[ $v =~ ^[0-9]{1,4}$ ]] || { echo "MIN_VALID_HOURS: 0-9999" >&2; return 1; } ;;
+    TARGET)
+      case $v in
+        files) ;;
+        proxmox) command -v pvenode >/dev/null 2>&1 || { echo "TARGET: proxmox needs pvenode (not a Proxmox VE host)" >&2; return 1; } ;;
+        *) echo "TARGET: files or proxmox" >&2; return 1 ;;
+      esac ;;
+    CERT_FILE|KEY_FILE|BUNDLE_FILE)
+      [ -z "$v" ] || [[ $v =~ ^/[A-Za-z0-9._/@+-]+$ && $v != */ ]] \
+        || { echo "$k: an absolute file path (or blank)" >&2; return 1; } ;;
+    FILE_OWNER) [ -z "$v" ] || [[ $v =~ ^$ident(:$ident)?$ ]] \
+        || { echo "FILE_OWNER: user or user:group (blank = root)" >&2; return 1; } ;;
+    KEY_MODE) [[ $v =~ ^0?[0-7]{3}$ ]] || { echo "KEY_MODE: octal file mode, e.g. 600 or 640" >&2; return 1; } ;;
+    VALIDATE_COMMAND|RELOAD_COMMAND|POST_COMMAND) : ;;   # the admin's own shell command (root-only config); blank = none
+    RESTART_PVEPROXY) [[ $v =~ ^(yes|no)$ ]] || { echo "RESTART_PVEPROXY: yes or no" >&2; return 1; } ;;
+    SCHEDULER) [[ $v =~ ^(auto|systemd|cron)$ ]] || { echo "SCHEDULER: auto, systemd or cron" >&2; return 1; } ;;
+    SCHEDULE)
+      case $v in
+        disabled|hourly|daily|weekly|monthly) ;;
+        *)
+          if [ "$(sched_backend)" = systemd ]; then
+            if ! { command -v systemd-analyze >/dev/null 2>&1 && systemd-analyze calendar "$v" >/dev/null 2>&1; }; then
+              echo "SCHEDULE: 'disabled', hourly/daily/weekly/monthly, or a systemd OnCalendar expression (e.g. '*-*-* 05:00:00', 'Mon 04:30')" >&2; return 1
+            fi
+          else
+            read -ra fields <<<"$v"
+            [ ${#fields[@]} -eq 5 ] || { echo "SCHEDULE: 'disabled', hourly/daily/weekly/monthly, or 5 cron fields, e.g. '0 5 * * *' (daily 05:00)" >&2; return 1; }
+            for f in "${fields[@]}"; do
+              [[ $f =~ ^[0-9*/,-]+$ ]] || { echo "SCHEDULE: invalid cron field: $f" >&2; return 1; }
+            done
+            v="${fields[*]}"
+          fi ;;
+      esac ;;
+    RANDOM_DELAY) delay_seconds "$v" >/dev/null || { echo "RANDOM_DELAY: seconds, or e.g. 90s, 15min, 1h (0 = none)" >&2; return 1; } ;;
+    *) echo "unknown setting: $k (valid: $KEYS)" >&2; return 1 ;;
+  esac
+  printf '%s' "$v"
+}
+
+# ask_value <prompt> : hidden prompt on a terminal; otherwise one line from stdin (e.g. ssh host ... < keyfile)
+ask_value() {
+  local a
+  if [ -t 0 ]; then
+    if is_secret "${1%%:*}"; then read -r -s -p "$1: " a; echo >&2; else read -r -p "$1: " a; fi
+  else
+    IFS= read -r a || [ -n "$a" ] || die "${1%%:*}: no value on stdin (use ssh -t for a prompt, or pipe the value in)"
+  fi
+  printf '%s' "$a"
+}
+
+# ---------------------------------------------------------------- Cert Warden
+# download <type> <name> <apikey> <outfile> : HTTPS only, verified against CW_HOST, optionally pinned to CW_IP.
+# The API key goes to curl on stdin (--config -), so it never shows up in the process list.
+cw_get() {
+  local code url="https://$CW_HOST:$CW_PORT${CW_PATH%/}/api/v1/download/$1/$2"
+  local -a opt=(-s --proto '=https' --tlsv1.2 -m 30 --config - -o "$4" -w '%{http_code}')
+  [ -n "$CW_IP" ] && opt+=(--resolve "$CW_HOST:$CW_PORT:$CW_IP")
+  [ -n "$CW_CA_FILE" ] && opt+=(--cacert "$CW_CA_FILE")
+  code=$(printf 'header = "X-API-Key: %s"\n' "$3" | curl "${opt[@]}" "$url") \
+    || { echo "Cert Warden unreachable or TLS failed ($url${CW_IP:+ via $CW_IP})"; return 1; }
+  [ "$code" = 200 ] || { echo "Cert Warden $1/$2 -> HTTP $code"; return 1; }
+}
+
+check_pair() {  # cert key -> ok if both parse and match
+  openssl x509 -in "$1" -noout 2>/dev/null || { echo "REJECT: not a certificate"; return 1; }
+  openssl pkey -in "$2" -noout 2>/dev/null || { echo "REJECT: not a private key"; return 1; }
+  [ "$(openssl x509 -in "$1" -noout -pubkey | sha256sum)" = "$(openssl pkey -in "$2" -pubout 2>/dev/null | sha256sum)" ] \
+    || { echo "REJECT: key does not match cert"; return 1; }
+}
+
+cert_sans() {  # cert -> one "DNS:name" per line (-ext needs OpenSSL 1.1.1; older ones fall back to -text)
+  { openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null \
+      || openssl x509 -in "$1" -noout -text | grep -A1 'Subject Alternative Name' | tail -n 1; } \
+    | tr ',' '\n' | sed 's/^[[:space:]]*//'
+}
+
+fetch_validate() {  # dir -> fullchain.pem + privkey.pem, validated
+  local d=$1 n san names
+  read -ra names <<<"$NAMES"   # array, so wildcard names like *.example.com are not globbed
+  cw_get certificates "$CW_CERT" "$CW_CERT_APIKEY" "$d/fullchain.pem" || return 1
+  cw_get privatekeys "$(key_name)" "$CW_KEY_APIKEY" "$d/privkey.pem" || return 1
+  check_pair "$d/fullchain.pem" "$d/privkey.pem" || return 1
+  san=$(cert_sans "$d/fullchain.pem")
+  for n in "${names[@]}"; do
+    grep -qixF "DNS:$n" <<<"$san" || { echo "REJECT: cert does not cover $n"; return 1; }
+  done
+  openssl x509 -in "$d/fullchain.pem" -noout -checkend $((MIN_VALID_HOURS * 3600)) >/dev/null \
+    || { echo "REJECT: cert expires within ${MIN_VALID_HOURS}h"; return 1; }
+}
+
+fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'; }
+
+installed_cert() {  # the file holding the certificate now in use
+  if [ "$TARGET" = proxmox ]; then echo "/etc/pve/nodes/$(uname -n)/pveproxy-ssl.pem"
+  else echo "${CERT_FILE:-$BUNDLE_FILE}"; fi
+}
+
+run_cmd() {  # label command
+  [ -n "$2" ] || return 0
+  local out rc=0
+  # fd 9 is the run lock: a daemon the command starts must not inherit it, or it would block every later run.
+  out=$(sh -c "$2" 2>&1 </dev/null 9>&-) || rc=$?
+  [ $rc = 0 ] || { echo "$1 failed (exit $rc)${out:+: $(echo "$out" | tail -n 3 | tr '\n' ' ')}"; return 1; }
+}
+
+served_fingerprint() {
+  local -a sni=(); [ -n "$NAMES" ] && sni=(-servername "${NAMES%% *}")
+  # 9>&-: BusyBox timeout leaves a watcher process behind for up to 10s, which must not hold the run lock.
+  echo | timeout 10 openssl s_client -connect "127.0.0.1:$VERIFY_PORT" "${sni[@]}" 2>/dev/null 9>&- \
+    | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'
+}
+
+# install_files <fullchain> <key> : replace CERT_FILE/KEY_FILE/BUNDLE_FILE, run VALIDATE_COMMAND and
+# RELOAD_COMMAND, and roll every file back if either fails. Returns 2 if VERIFY_PORT still serves another cert.
+install_files() {
+  local c=$1 k=$2 fp i dir new err served
+  local -a dst=() src=() mode=() tmp=()
+  check_pair "$c" "$k" || return 1
+  fp=$(fingerprint "$c")
+  if [ -n "$CERT_FILE" ]; then dst+=("$CERT_FILE"); src+=("$c"); mode+=(644); fi
+  if [ -n "$KEY_FILE" ]; then dst+=("$KEY_FILE"); src+=("$k"); mode+=("$KEY_MODE"); fi
+  if [ -n "$BUNDLE_FILE" ]; then dst+=("$BUNDLE_FILE"); src+=(:bundle); mode+=("$KEY_MODE"); fi
+  for i in "${!dst[@]}"; do   # stage every file next to its target first, so the swap itself can't half-fail
+    dir=$(dirname "${dst[$i]}")
+    if ! { mkdir -p "$dir" && new=$(umask 077; mktemp "$dir/.cwp-new.XXXXXX"); }; then
+      echo "cannot write to $dir"; rm -f "${tmp[@]}"; return 1
+    fi
+    tmp+=("$new")
+    if [ "${src[$i]}" = :bundle ]; then set -- "$c" "$k"; else set -- "${src[$i]}"; fi
+    if ! { cat "$@" > "$new" && chmod "${mode[$i]}" "$new" && { [ -z "$FILE_OWNER" ] || chown "$FILE_OWNER" "$new"; }; }; then
+      echo "cannot prepare ${dst[$i]}"; rm -f "${tmp[@]}"; return 1
+    fi
+  done
+  for i in "${!dst[@]}"; do
+    rm -f "${dst[$i]}.cwp-prev"
+    if [ -f "${dst[$i]}" ]; then cp -p "${dst[$i]}" "${dst[$i]}.cwp-prev"; fi
+  done
+  for i in "${!dst[@]}"; do mv -f "${tmp[$i]}" "${dst[$i]}"; done
+  sync
+  if ! err=$(run_cmd validate "$VALIDATE_COMMAND") || ! err=$(run_cmd reload "$RELOAD_COMMAND"); then
+    printf '%s ' "$err"
+    for i in "${!dst[@]}"; do
+      if [ -f "${dst[$i]}.cwp-prev" ]; then mv -f "${dst[$i]}.cwp-prev" "${dst[$i]}"; else rm -f "${dst[$i]}"; fi
+    done
+    sync; run_cmd "reload after rollback" "$RELOAD_COMMAND" >/dev/null || true
+    echo "- rolled back to the previous certificate"; return 1
+  fi
+  for i in "${!dst[@]}"; do rm -f "${dst[$i]}.cwp-prev"; done
+  if [ -n "$VERIFY_PORT" ]; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      served=$(served_fingerprint); [ "$served" = "$fp" ] && return 0; sleep 1
+    done
+    echo "installed, but port $VERIFY_PORT still serves ${served:-nothing} (expected $fp)"; return 2
+  fi
+}
+
+install_proxmox() {  # fullchain key
+  local restart=0 out; [ "$RESTART_PVEPROXY" = yes ] && restart=1
+  out=$(pvenode cert set "$1" "$2" --force 1 --restart "$restart" 2>&1 >/dev/null) || { echo "$out"; return 1; }
+}
+
+# install <fullchain> <key> <label> : the configured target, then POST_COMMAND; logs the outcome
+install_and_log() {
+  local out rc=0 fp; fp=$(fingerprint "$1")
+  if [ "$TARGET" = proxmox ]; then out=$(install_proxmox "$1" "$2") || rc=$?
+  else out=$(install_files "$1" "$2" 2>&1) || rc=$?; fi
+  case $rc in
+    0) log "installed $3, $(openssl x509 -in "$1" -noout -enddate), $fp" ;;
+    2) log "WARNING $out"; exit 1 ;;
+    *) log "ERROR install: $out"; exit 1 ;;
+  esac
+  # The new certificate is live at this point: a failing POST_COMMAND is reported, never rolled back.
+  if ! out=$(run_cmd "post command" "$POST_COMMAND"); then log "WARNING $out"; exit 1; fi
+  [ -z "$POST_COMMAND" ] || log "post command OK"
+}
+
+TMPDIR_PULL=""
+cleanup() { [ -n "${TMPDIR_PULL:-}" ] && rm -rf "$TMPDIR_PULL"; return 0; }
+trap cleanup EXIT
+new_tmp() { TMPDIR_PULL=$(umask 077; mktemp -d); }
+take_lock() { exec 9>"$LOCK"; flock -n 9 || { [ "${1:-}" = quiet ] && exit 0; die "another $NAME run is in progress"; }; }
+need_root() { [ "$(id -u)" = 0 ] || die "must be run as root"; }
+
+# ---------------------------------------------------------------- schedule
+remove_cron() {
+  local t=$CRONTABS/root tmp
+  rm -f "$CRON_D"
+  if [ -f "$t" ] && grep -qF "$CRON_MARK" "$t"; then
+    tmp=$(mktemp "$t.XXXXXX"); grep -vF "$CRON_MARK" "$t" > "$tmp" || true
+    chmod 600 "$tmp"; mv -f "$tmp" "$t"; touch "$CRONTABS/cron.update" 2>/dev/null || true
+  fi
+}
+
+remove_systemd() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl disable --now "$TIMER" >/dev/null 2>&1 || true
+  if [ -e "$DROPIN" ]; then rm -f "$DROPIN"; rmdir "$DROPIN_DIR" 2>/dev/null || true; fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+write_cron() {  # cron fields
+  local line="$1 $BIN run --cron" tmp
+  if [ -d "$CRONTABS" ]; then   # BusyBox crond / dcron (Alpine, embedded): root's crontab
+    tmp=$(mktemp "$CRONTABS/root.XXXXXX")
+    { grep -vF "$CRON_MARK" "$CRONTABS/root" 2>/dev/null || true; echo "$line >/dev/null 2>&1 $CRON_MARK"; } > "$tmp"
+    chmod 600 "$tmp"; mv -f "$tmp" "$CRONTABS/root"; touch "$CRONTABS/cron.update" 2>/dev/null || true
+    echo "$CRONTABS/root"
+  elif [ -d /etc/cron.d ]; then  # cronie, Debian cron, ...
+    printf '# Generated by %s apply-schedule from %s - do not edit\nSHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n%s\n' \
+      "$NAME" "$CONF" "${line/ $BIN/ root $BIN} >/dev/null 2>&1" > "$CRON_D"
+    chmod 644 "$CRON_D"
+    echo "$CRON_D"
+  else
+    return 1
+  fi
+}
+
+cmd_apply_schedule() {
+  need_root; read_conf
+  local backend secs where; backend=$(sched_backend)
+  if [ "$SCHEDULE" != disabled ] && [ -n "$SCHEDULE" ] && [ -z "$(conf_missing)" ]; then
+    validate SCHEDULE "$SCHEDULE" >/dev/null || exit 1
+    secs=$(delay_seconds "$RANDOM_DELAY") || { validate RANDOM_DELAY "$RANDOM_DELAY" >/dev/null; exit 1; }
+    if [ "$backend" = systemd ]; then
+      remove_cron
+      mkdir -p "$DROPIN_DIR"
+      printf '# Generated by %s apply-schedule from %s - do not edit\n[Timer]\nOnCalendar=\nOnCalendar=%s\nRandomizedDelaySec=%s\n' \
+        "$NAME" "$CONF" "$SCHEDULE" "$secs" > "$DROPIN"
+      systemctl daemon-reload
+      systemctl enable "$TIMER" >/dev/null 2>&1
+      systemctl restart "$TIMER"
+      echo "schedule: $SCHEDULE (systemd timer, + up to $RANDOM_DELAY random delay)"
+    else
+      remove_systemd
+      where=$(write_cron "$(cron_keyword "$SCHEDULE")") \
+        || die "no cron found (neither $CRONTABS nor /etc/cron.d): install cron (e.g. cronie) or use systemd"
+      echo "schedule: $(cron_keyword "$SCHEDULE") (cron, $where, + up to $RANDOM_DELAY random delay)"
+    fi
+  else
+    remove_systemd; remove_cron
+    if [ "$SCHEDULE" != disabled ] && [ -n "$(conf_missing)" ]; then
+      echo "schedule: disabled until configured (missing: $(conf_missing))"
+    else echo "schedule: disabled"; fi
+  fi
+}
+
+schedule_state() {
+  if [ -f "$DROPIN" ] && systemctl is-enabled --quiet "$TIMER" 2>/dev/null; then
+    echo "$SCHEDULE (systemd timer, + up to $RANDOM_DELAY random delay), next: $(systemctl show "$TIMER" -p NextElapseUSecRealtime --value 2>/dev/null || echo '?')"
+  elif [ -f "$CRON_D" ] || grep -qsF "$CRON_MARK" "$CRONTABS/root"; then
+    echo "$(cron_keyword "$SCHEDULE") (cron, + up to $RANDOM_DELAY random delay)"
+  else echo "disabled"; fi
+}
+
+# ---------------------------------------------------------------- commands
+cmd_run() {
+  need_root; read_conf
+  if [ "${1:-}" = --cron ]; then  # from cron: quiet, random delay, and a second copy just leaves
+    QUIET=1; require_conf
+    local max; max=$(delay_seconds "$RANDOM_DELAY" 2>/dev/null || echo 0)
+    [ "$max" -gt 0 ] && sleep $(( (RANDOM * 32768 + RANDOM) % (max + 1) ))
+    take_lock quiet
+  else
+    require_conf; take_lock
+  fi
+  new_tmp
+  local out fp cur
+  if ! out=$(fetch_validate "$TMPDIR_PULL"); then log "ERROR $out"; exit 1; fi
+  fp=$(fingerprint "$TMPDIR_PULL/fullchain.pem")
+  cur=$(installed_cert)
+  if [ -f "$cur" ] && [ "$(fingerprint "$cur")" = "$fp" ]; then
+    log "unchanged $NAMES ($fp)"; exit 0
+  fi
+  install_and_log "$TMPDIR_PULL/fullchain.pem" "$TMPDIR_PULL/privkey.pem" "$NAMES"
+}
+
+cmd_install_files() {
+  need_root; read_conf
+  [ $# -eq 2 ] || die "usage: $NAME install-files CERT_OR_FULLCHAIN KEY"
+  if [ ! -f "$1" ] || [ ! -f "$2" ]; then die "file not found"; fi
+  take_lock
+  local out cur
+  out=$(check_pair "$1" "$2") || die "$out"
+  cur=$(installed_cert)
+  if [ -f "$cur" ] && [ "$(fingerprint "$cur")" = "$(fingerprint "$1")" ]; then echo "unchanged ($(fingerprint "$1"))"; return 0; fi
+  install_and_log "$1" "$2" "from $1"
+}
+
+cmd_test() {
+  need_root; read_conf; require_conf; new_tmp
+  local out rc=0
+  if out=$(fetch_validate "$TMPDIR_PULL" 2>&1); then
+    echo "OK - certificate and key downloaded and verified (nothing installed)"
+    openssl x509 -in "$TMPDIR_PULL/fullchain.pem" -noout -subject -issuer -enddate | sed 's/^/  /'
+    logq "test OK $NAMES ($(openssl x509 -in "$TMPDIR_PULL/fullchain.pem" -noout -enddate))"
+  else echo "FAILED: $out"; logq "test FAILED $out"; rc=1; fi
+  cleanup   # explicit: also runs when called in a subshell, where the EXIT trap is not inherited
+  return $rc
+}
+
+cmd_status() {
+  need_root; read_conf
+  echo "$NAME $VERSION  config=$CONF"
+  local miss cur; miss=$(conf_missing)
+  if [ -n "$miss" ]; then echo "  not configured (missing: $miss)"
+  else echo "  Cert Warden: https://$CW_HOST:$CW_PORT${CW_PATH%/}${CW_IP:+ (pinned $CW_IP)}  cert=$CW_CERT key=$(key_name)  names: $NAMES"; fi
+  if [ "$TARGET" = proxmox ]; then echo "  target: proxmox (pvenode, restart pveproxy: $RESTART_PVEPROXY)"
+  else echo "  target: files ${CERT_FILE:+cert=$CERT_FILE }${KEY_FILE:+key=$KEY_FILE }${BUNDLE_FILE:+bundle=$BUNDLE_FILE}"
+       echo "  reload: ${RELOAD_COMMAND:-(none)}   verify port: ${VERIFY_PORT:-(none)}"; fi
+  echo "  post command: ${POST_COMMAND:-(none)}   min validity: ${MIN_VALID_HOURS}h"
+  echo "  schedule: $(schedule_state)${miss:+ (not configured)}   scheduler: $(sched_backend)"
+  cur=$(installed_cert)
+  if [ -n "$cur" ] && [ -f "$cur" ]; then openssl x509 -in "$cur" -noout -subject -issuer -enddate | sed 's/^/  installed: /'
+  else echo "  installed: (no certificate at ${cur:-?})"; fi
+}
+
+cmd_config() {
+  need_root; read_conf
+  local sub=${1:-show}; shift || true
+  local k v kv sched=0
+  case $sub in
+    show)
+      for k in $KEYS; do
+        if is_secret "$k"; then v=$([ -n "${!k}" ] && echo "(set)" || echo "(not set)"); else v=${!k}; fi
+        printf '%-17s %s\n' "$k" "$v"
+      done ;;
+    reveal)
+      for k in $SECRETS; do printf '%-17s %s\n' "$k" "${!k}"; done ;;
+    set)
+      [ $# -gt 0 ] || die "usage: $NAME config set KEY=VALUE ... (KEY=- or KEY alone asks for the value)"
+      for kv in "$@"; do
+        if [[ $kv == *=* ]]; then k=${kv%%=*} v=${kv#*=}; else k=$kv v=-; fi
+        is_key "$k" || die "unknown setting: $k (valid: $KEYS)"
+        if [ "$v" = - ]; then v=$(ask_value "$k") || exit 1; fi
+        if [ "$k" = SCHEDULE ]; then sched=1; printf -v "$k" '%s' "$v"; continue; fi   # checked last (needs SCHEDULER)
+        v=$(validate "$k" "$v") || exit 1
+        printf -v "$k" '%s' "$v"
+      done
+      if [ $sched = 1 ]; then SCHEDULE=$(validate SCHEDULE "$SCHEDULE") || exit 1; fi
+      write_conf; echo "saved $CONF"
+      cmd_apply_schedule ;;
+    *) die "usage: $NAME config [show | reveal | set KEY=VALUE ...]" ;;
+  esac
+}
+
+cmd_log() {
+  need_root
+  case ${1:-50} in
+    clear) : > "$LOG_FILE"; echo "cleared $LOG_FILE (the journal/syslog is not touched)" ;;
+    *[!0-9]*) die "usage: $NAME log [N|clear]" ;;
+    *) if [ -s "$LOG_FILE" ]; then tail -n "${1:-50}" "$LOG_FILE"; else echo "(log is empty)"; fi ;;
+  esac
+}
+
+ask() {  # var prompt [hidden]
+  local a cur=${!1}
+  while :; do
+    if [ -n "${3:-}" ]; then read -r -s -p "  $2${cur:+ [keep current]}: " a; echo
+    else read -r -p "  $2${cur:+ [$cur]}: " a; fi
+    [ -n "$a" ] || return 0
+    [ "$a" = - ] && a=""
+    if a=$(validate "$1" "$a"); then printf -v "$1" '%s' "$a"; return 0; fi
+  done
+}
+
+cmd_setup() {
+  need_root; read_conf
+  [ -t 0 ] || die "setup is interactive: run it on a terminal (ssh -t host $NAME setup), or use config set"
+  echo "$NAME setup - Enter keeps the value in [brackets], '-' clears an optional value"
+  ask CW_HOST "Cert Warden HTTPS host name (the name on its own certificate)"
+  ask CW_PORT "Cert Warden HTTPS port"
+  ask CW_PATH "Cert Warden base path"
+  ask CW_IP "Pin connection to this IP (optional)"
+  ask CW_CA_FILE "Custom CA file (optional, blank = system CAs)"
+  ask NAMES "Name(s) this host is reached as, space-separated"
+  ask CW_CERT "Cert Warden certificate name"
+  ask CW_KEY "Cert Warden private key name (blank = certificate name)"
+  ask CW_CERT_APIKEY "Certificate API key (hidden)" hidden
+  ask CW_KEY_APIKEY "Private key API key (hidden)" hidden
+  ask MIN_VALID_HOURS "Reject certificates valid for fewer hours than"
+  ask TARGET "Install as: files (any service) or proxmox (pvenode)"
+  if [ "$TARGET" = proxmox ]; then
+    ask RESTART_PVEPROXY "Restart pveproxy after installing (yes/no)"
+  else
+    ask CERT_FILE "Write the certificate (full chain) to ('-' = don't)"
+    ask KEY_FILE "Write the private key to ('-' = don't)"
+    ask BUNDLE_FILE "Also write chain + key in one file to (optional, e.g. for HAProxy)"
+    ask FILE_OWNER "Owner of the files, user[:group] (blank = root)"
+    ask KEY_MODE "Private key file mode"
+    ask VALIDATE_COMMAND "Check command before reloading, e.g. 'nginx -t' ('-' = none)"
+    ask RELOAD_COMMAND "Reload command, e.g. 'systemctl reload nginx' ('-' = none)"
+    ask VERIFY_PORT "Check that this local port serves the new cert ('-' = don't check)"
+  fi
+  ask POST_COMMAND "Command to run after every install, e.g. restart other services ('-' = none)"
+  ask SCHEDULER "Scheduler: auto, systemd or cron (now: $(sched_backend))"
+  if [ "$(sched_backend)" = systemd ]; then
+    ask SCHEDULE "Schedule (daily, OnCalendar like '*-*-* 05:00:00', or 'disabled')"
+  else
+    ask SCHEDULE "Schedule (daily, 5 cron fields like '0 5 * * *', or 'disabled')"
+  fi
+  ask RANDOM_DELAY "Random delay added to each scheduled run (e.g. 15min, 0)"
+  local miss; miss=$(conf_missing)
+  [ -z "$miss" ] || die "missing: $miss - nothing saved"
+  write_conf; echo "  saved $CONF (root-only)"
+  cmd_apply_schedule | sed 's/^/  /'
+  echo "  testing download..."
+  ( cmd_test ) | sed 's/^/  /' || true
+}
+
+# Package hooks (deb/rpm/Arch maintainer scripts and install.sh), not for interactive use.
+cmd_post_install() {
+  need_root
+  mkdir -p "$(dirname "$CONF")"; chmod 700 "$(dirname "$CONF")"
+  # Upgrading from the Proxmox-only package: its config has no TARGET and installed with pvenode.
+  if [ -f "$CONF" ] && ! grep -q '^TARGET=' "$CONF" && command -v pvenode >/dev/null 2>&1; then
+    echo 'TARGET="proxmox"' >> "$CONF"
+    echo "$NAME: existing Proxmox config found - set TARGET=proxmox"
+  fi
+  if [ -d /run/systemd/system ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+  if [ -f "$CONF" ]; then ( cmd_apply_schedule ) || true
+  else echo "$NAME: not configured yet - run: $NAME setup"; fi
+}
+
+cmd_pre_remove() { need_root; remove_systemd; remove_cron; }
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  test) cmd_test ;;
+  status) cmd_status ;;
+  setup) cmd_setup ;;
+  config) shift; cmd_config "$@" ;;
+  install-files) shift; cmd_install_files "$@" ;;
+  log) shift; cmd_log "$@" ;;
+  apply-schedule) cmd_apply_schedule ;;
+  _post-install) cmd_post_install ;;
+  _pre-remove) cmd_pre_remove ;;
+  version|--version) echo "$NAME $VERSION" ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

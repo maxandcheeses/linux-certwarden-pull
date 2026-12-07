@@ -1,0 +1,20 @@
+# Built by ./build.sh arch (needs makepkg, as a non-root user), which puts the source tarball next to this file.
+pkgname=certwarden-pull
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Pull this host's TLS certificate from Cert Warden"
+arch=('any')
+url="https://github.com/maxandcheeses/linux-certwarden-pull"
+license=('GPL-3.0-or-later')
+depends=('bash' 'curl' 'openssl' 'util-linux' 'ca-certificates')
+optdepends=('cronie: cron scheduling on hosts without systemd')
+options=('!strip' '!debug')
+install=certwarden-pull.install
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "$pkgname-$pkgver"
+  ./install.sh --destdir "$pkgdir" --prefix /usr --no-hooks
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

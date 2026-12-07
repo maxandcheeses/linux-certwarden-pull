@@ -1,0 +1,97 @@
+name: Release
+# Push a tag v<version> (matching VERSION and the newest changelog entry) to publish a GitHub Release with
+# every package. Run it by hand (Actions > Release > Run workflow) for a dry run: the packages are kept as a
+# workflow artifact only.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        distro: [debian, ubuntu, fedora, alma, opensuse, arch, alpine]
+        exclude:
+          - runner: ubuntu-24.04-arm
+            distro: arch
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke test (${{ matrix.distro }})
+        run: tests/smoke/run.sh ${{ matrix.distro }}
+
+  deb:
+    needs: smoke
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: apt-get -qq update && apt-get -qq install -y --no-install-recommends git ca-certificates lintian python3 >/dev/null
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && .github/scripts/check-version.sh
+      - run: ./build.sh tar deb && lintian --fail-on error --suppress-tags maintainer-script-calls-systemctl dist/*.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-deb, path: "dist/*.deb\ndist/*.tar.gz" }
+
+  rpm:
+    needs: smoke
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - run: dnf -q -y install git rpm-build python3 gzip
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && ./build.sh rpm
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-rpm, path: dist/*.rpm }
+
+  arch:
+    needs: smoke
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: |
+          sed -i 's/^\[options\]$/[options]\nDisableSandbox/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git base-devel python
+      - uses: actions/checkout@v4
+      - name: Build (makepkg runs as a normal user)
+        run: |
+          useradd -m builder && chown -R builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          runuser -u builder -- ./build.sh arch
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-arch, path: "dist/*.pkg.tar.*" }
+
+  publish:
+    needs: [deb, rpm, arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: pkg-*, merge-multiple: true }
+      - name: Checksums and notes
+        run: |
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS && cd ..
+          # Release notes: the bullet lines of the newest changelog entry.
+          awk 'NR>1 && /^ -- /{exit} NR>1' changelog | sed -e 's/^  \* /- /' -e 's/^    /  /' -e '/^$/d' > notes.md
+      - name: Keep files (dry run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: certwarden-pull-packages
+          path: dist/*
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md
+          fi

@@ -1,0 +1,3 @@
+post_install() { certwarden-pull _post-install || true; }
+post_upgrade() { post_install; }
+pre_remove() { certwarden-pull _pre-remove || true; }

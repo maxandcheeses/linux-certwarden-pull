@@ -1,0 +1,86 @@
+.TH CERTWARDEN-PULL 8 "@VERSION@" "certwarden-pull @VERSION@" "System Administration"
+.SH NAME
+certwarden-pull \- install this host's TLS certificate from Cert Warden
+.SH SYNOPSIS
+.B certwarden-pull
+.RB { run | test | status | setup | apply-schedule }
+.br
+.B certwarden-pull config
+.RB [ show | reveal | set
+.IR KEY [= VALUE ]...]
+.br
+.B certwarden-pull install-files
+.I CERT KEY
+.br
+.B certwarden-pull log
+.RI [ N | clear ]
+.SH DESCRIPTION
+Downloads the certificate and private key from a Cert Warden server over HTTPS (one API key each),
+checks that the certificate covers every configured name, is valid long enough and matches the key,
+and installs it only if it differs from the installed one. With
+.B TARGET=files
+it writes the certificate, key and optional bundle file, runs VALIDATE_COMMAND and RELOAD_COMMAND,
+and rolls every file back if either fails. With
+.B TARGET=proxmox
+it uses
+.BR "pvenode cert set" .
+POST_COMMAND runs after every successful install, for example to restart other services that use the
+certificate.
+.SH COMMANDS
+.TP
+.B run
+Fetch, validate, install if changed. Used by
+.B certwarden-pull.timer
+or the cron entry
+.RB ( "run \-\-cron" ).
+.TP
+.B test
+Fetch and validate only.
+.TP
+.B status
+Settings summary (no secrets), installed certificate and schedule.
+.TP
+.B setup
+Interactive configuration; API keys are read hidden. Needs a terminal
+.RB ( "ssh \-t" ).
+.TP
+.BR config " [" show "]"
+Print all settings; API keys are shown only as set or not set.
+.TP
+.BI "config set " KEY = VALUE " ..."
+Validate and save settings, then re-apply the schedule. A value of
+.BR \- ,
+or a
+.I KEY
+with no value, asks for it: hidden on a terminal, otherwise one line from standard input, e.g.
+.B ssh host certwarden-pull config set CW_CERT_APIKEY=\- < keyfile.
+The value never appears in shell history or the process list.
+.TP
+.B config reveal
+Print the saved API keys.
+.TP
+.BI "install-files " "CERT KEY"
+Install a local certificate and key through the configured target, without downloading.
+.TP
+.BR log " [\fIN\fR|" clear ]
+Show the last N lines (default 50) of the log, or clear it. The journal is not touched.
+.TP
+.B apply-schedule
+Write the systemd timer drop-in, or the cron entry, from SCHEDULE and RANDOM_DELAY.
+.SH FILES
+.TP
+.I /etc/certwarden-pull/certwarden-pull.conf
+Settings (mode 600). See README.md in the package documentation for every key and its default.
+.TP
+.I /etc/systemd/system/certwarden-pull.timer.d/schedule.conf
+Generated schedule (systemd).
+.TP
+.IR /etc/cron.d/certwarden-pull " or " /etc/crontabs/root
+Generated schedule (cron).
+.TP
+.I /var/log/certwarden-pull.log
+Log of runs and tests (last 1000 lines).
+.SH SEE ALSO
+.BR crontab (5),
+.BR systemd.time (7),
+.BR pvenode (1)
