@@ -1,0 +1,2 @@
+#!/bin/sh
+certwarden-pull _pre-remove || true

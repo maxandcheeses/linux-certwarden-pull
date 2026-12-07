@@ -13,9 +13,12 @@ certwarden-pull (2026.12.07) stable; urgency=medium
     terminal, otherwise one line from stdin, so keys stay out of shell
     history (e.g. over ssh).
   * API keys reach curl on stdin, never on its command line.
-  * Packages: deb, rpm, Arch and a tarball with install.sh; all
-    architecture-independent (x86_64, arm64, armhf, ...).
+  * Packages: deb, rpm, Arch, Alpine apk and a tarball with install.sh;
+    all architecture-independent (x86_64, arm64, armhf, ...).
+  * Signed apt, dnf/zypper, pacman and apk repositories on GitHub Pages.
+  * Removing the rpm, Arch or apk package deletes the settings and log
+    (deb: purge; tarball: uninstall --purge).
   * An existing Proxmox config is upgraded in place (TARGET=proxmox).
   * Licensed GPL-3.0-or-later.
 
- -- Maxwell Luong <dev@allthingsengineering.io>  Mon, 07 Dec 2026 12:00:00 -0500
+ -- Maxwell Luong <164303325+maxandcheeses@users.noreply.github.com>  Mon, 07 Dec 2026 12:00:00 -0500

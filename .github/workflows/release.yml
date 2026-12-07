@@ -1,7 +1,9 @@
 name: Release
 # Push a tag v<version> (matching VERSION and the newest changelog entry) to publish a GitHub Release with
-# every package. Run it by hand (Actions > Release > Run workflow) for a dry run: the packages are kept as a
-# workflow artifact only.
+# every package and to update the signed package repositories on GitHub Pages. Run it by hand
+# (Actions > Release > Run workflow) for a dry run: everything is built and signed, but only kept as
+# workflow artifacts. Signing needs the repository secrets SIGNING_KEY (armored GnuPG private key, the one
+# in packaging/repo/keys/fingerprint) and APK_SIGNING_KEY (RSA private key for packaging/repo/keys/certwarden-pull.rsa.pub).
 on:
   push:
     tags: ['v*']
@@ -10,13 +12,16 @@ on:
 permissions:
   contents: write
 
+env:
+  BASE_URL: https://maxandcheeses.github.io/linux-certwarden-pull
+
 jobs:
   smoke:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
-        distro: [debian, ubuntu, fedora, alma, opensuse, arch, alpine]
+        distro: [debian, ubuntu, fedora, alma, opensuse, arch, alpine, tarball]
         exclude:
           - runner: ubuntu-24.04-arm
             distro: arch
@@ -26,64 +31,125 @@ jobs:
       - name: Smoke test (${{ matrix.distro }})
         run: tests/smoke/run.sh ${{ matrix.distro }}
 
+  repo-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Signed repositories (throwaway keys), installed on every distro
+        run: tests/repo/run.sh
+
   deb:
-    needs: smoke
+    needs: [smoke, repo-test]
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - run: apt-get -qq update && apt-get -qq install -y --no-install-recommends git ca-certificates lintian python3 >/dev/null
+      - run: apt-get -qq update && apt-get -qq install -y --no-install-recommends git ca-certificates lintian python3 apt-utils gnupg >/dev/null
       - uses: actions/checkout@v4
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && .github/scripts/check-version.sh
       - run: ./build.sh tar deb && lintian --fail-on error --suppress-tags maintainer-script-calls-systemctl dist/*.deb
+      - name: Signed apt repository
+        env: { SIGNING_KEY: "${{ secrets.SIGNING_KEY }}" }
+        run: |
+          [ -n "$SIGNING_KEY" ] || { echo "::error::secret SIGNING_KEY is not set"; exit 1; }
+          export GNUPGHOME=$(mktemp -d) SIGN_KEY=$(cat packaging/repo/keys/fingerprint)
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          packaging/repo/make-repo.sh deb dist site "$BASE_URL"
       - uses: actions/upload-artifact@v4
         with: { name: pkg-deb, path: "dist/*.deb\ndist/*.tar.gz" }
+      - uses: actions/upload-artifact@v4
+        with: { name: site-deb, path: site }
 
   rpm:
-    needs: smoke
+    needs: [smoke, repo-test]
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - run: dnf -q -y install git rpm-build python3 gzip
+      - run: dnf -q -y install git rpm-build rpm-sign createrepo_c gnupg2 python3 gzip
       - uses: actions/checkout@v4
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && ./build.sh rpm
+      - name: Signed rpm repository
+        env: { SIGNING_KEY: "${{ secrets.SIGNING_KEY }}" }
+        run: |
+          [ -n "$SIGNING_KEY" ] || { echo "::error::secret SIGNING_KEY is not set"; exit 1; }
+          export GNUPGHOME=$(mktemp -d) SIGN_KEY=$(cat packaging/repo/keys/fingerprint)
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          packaging/repo/make-repo.sh rpm dist site "$BASE_URL"
       - uses: actions/upload-artifact@v4
-        with: { name: pkg-rpm, path: dist/*.rpm }
+        with: { name: pkg-rpm, path: site/rpm/*.rpm }
+      - uses: actions/upload-artifact@v4
+        with: { name: site-rpm, path: site }
 
   arch:
-    needs: smoke
+    needs: [smoke, repo-test]
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
       - run: |
           sed -i 's/^\[options\]$/[options]\nDisableSandbox/' /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git base-devel python
+          pacman -Syu --noconfirm --needed git base-devel python gnupg
       - uses: actions/checkout@v4
       - name: Build (makepkg runs as a normal user)
         run: |
           useradd -m builder && chown -R builder "$GITHUB_WORKSPACE"
           runuser -u builder -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
           runuser -u builder -- ./build.sh arch
+      - name: Signed pacman repository
+        env: { SIGNING_KEY: "${{ secrets.SIGNING_KEY }}" }
+        run: |
+          [ -n "$SIGNING_KEY" ] || { echo "::error::secret SIGNING_KEY is not set"; exit 1; }
+          export GNUPGHOME=$(mktemp -d) SIGN_KEY=$(cat packaging/repo/keys/fingerprint)
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          packaging/repo/make-repo.sh arch dist site "$BASE_URL"
       - uses: actions/upload-artifact@v4
-        with: { name: pkg-arch, path: "dist/*.pkg.tar.*" }
+        with: { name: pkg-arch, path: "site/arch/*.pkg.tar.zst*" }
+      - uses: actions/upload-artifact@v4
+        with: { name: site-arch, path: site }
+
+  apk:
+    needs: [smoke, repo-test]
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - run: apk add -q bash git python3 openssl abuild apk-tools tar
+      - uses: actions/checkout@v4
+      - name: Signed apk package and repository
+        env: { APK_SIGNING_KEY: "${{ secrets.APK_SIGNING_KEY }}" }
+        run: |
+          [ -n "$APK_SIGNING_KEY" ] || { echo "::error::secret APK_SIGNING_KEY is not set"; exit 1; }
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          k=$(mktemp -d) && printf '%s\n' "$APK_SIGNING_KEY" > "$k/certwarden-pull.rsa" && chmod 600 "$k/certwarden-pull.rsa"
+          cp packaging/repo/keys/certwarden-pull.rsa.pub "$k/"
+          export APK_KEY=$k/certwarden-pull.rsa
+          ./build.sh apk
+          packaging/repo/make-repo.sh apk dist site "$BASE_URL"
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-apk, path: dist/*.apk }
+      - uses: actions/upload-artifact@v4
+        with: { name: site-apk, path: site }
 
   publish:
-    needs: [deb, rpm, arch]
+    needs: [deb, rpm, arch, apk]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: dist, pattern: pkg-*, merge-multiple: true }
-      - name: Checksums and notes
+      - uses: actions/download-artifact@v4
+        with: { path: site, pattern: site-*, merge-multiple: true }
+      - name: Checksums, notes, Pages site
         run: |
-          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS && cd ..
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           # Release notes: the bullet lines of the newest changelog entry.
           awk 'NR>1 && /^ -- /{exit} NR>1' changelog | sed -e 's/^  \* /- /' -e 's/^    /  /' -e '/^$/d' > notes.md
-      - name: Keep files (dry run)
+          cp packaging/repo/keys/certwarden-pull.asc site/
+          gpg --dearmor < packaging/repo/keys/certwarden-pull.asc > site/certwarden-pull.gpg
+          sed -e "s|@BASE@|$BASE_URL|g" -e "s|@FPR@|$(cat packaging/repo/keys/fingerprint)|g" -e "s|@VERSION@|$(cat VERSION)|g" \
+            packaging/repo/index.html > site/index.html
+          touch site/.nojekyll
+          find site -type f | sort
+      - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
-        with:
-          name: certwarden-pull-packages
-          path: dist/*
+        with: { name: dry-run, path: "dist/*\nsite/" }
       - name: Publish release
         if: github.ref_type == 'tag'
         env:
@@ -95,3 +161,20 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md
           fi
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref_type == 'tag'
+        with: { path: site }
+
+  pages:
+    if: github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

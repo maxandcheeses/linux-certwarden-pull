@@ -16,11 +16,11 @@ image_of() {
     debian) echo debian:stable-slim ;; ubuntu) echo ubuntu:latest ;;
     fedora) echo fedora:latest ;; alma) echo almalinux:latest ;;
     opensuse) echo opensuse/leap:latest ;; arch) echo archlinux:latest ;;
-    alpine) echo alpine:latest ;;
+    alpine|tarball) echo alpine:latest ;;
     *) return 1 ;;
   esac
 }
-ALL="debian ubuntu fedora alma opensuse arch alpine"
+ALL="debian ubuntu fedora alma opensuse arch alpine tarball"
 # shellcheck disable=SC2086 # split on purpose
 [ $# -gt 0 ] || set -- $ALL
 for d in "$@"; do image_of "$d" >/dev/null || { echo "unknown distro: $d (known: $ALL)"; exit 2; }; done

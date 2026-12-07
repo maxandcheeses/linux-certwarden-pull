@@ -57,6 +57,11 @@ case $DISTRO in
     q pacman -U --noconfirm ./dist/*-any.pkg.tar.*
     PKG=arch ;;
   alpine)
+    q apk add -q bash curl openssl ca-certificates python3 abuild
+    q ./build.sh apk
+    q apk add -q --allow-untrusted ./dist/certwarden-pull-[0-9]*.apk
+    PKG=apk ;;
+  tarball)   # the generic install: release tarball + install.sh, on Alpine (BusyBox, no systemd)
     q apk add -q bash curl openssl ca-certificates python3
     q ./build.sh tar
     mkdir -p /tmp/unpacked && tar xzf dist/*.tar.gz -C /tmp/unpacked

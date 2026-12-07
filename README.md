@@ -29,19 +29,63 @@ Every run:
 
 ## Install
 
-Download from the [releases](https://github.com/maxandcheeses/linux-certwarden-pull/releases). Each package
-is `all`/`noarch`/`any`, so there is one per format, not one per CPU.
+### From the package repository (recommended: updates come with your normal system updates)
+
+The repositories at <https://maxandcheeses.github.io/linux-certwarden-pull/> are signed with the key `EC3AD9EF03D5134AA8B63624153A93B1BE59C6DC`
+([`certwarden-pull.asc`](packaging/repo/keys/certwarden-pull.asc)). Run as root:
+
+**Debian, Ubuntu, Raspberry Pi OS, Proxmox VE**
+```
+install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://maxandcheeses.github.io/linux-certwarden-pull/certwarden-pull.gpg -o /etc/apt/keyrings/certwarden-pull.gpg
+echo "deb [signed-by=/etc/apt/keyrings/certwarden-pull.gpg] https://maxandcheeses.github.io/linux-certwarden-pull/deb ./" > /etc/apt/sources.list.d/certwarden-pull.list
+apt update && apt install certwarden-pull
+```
+
+**Fedora, RHEL, AlmaLinux, Rocky Linux**
+```
+rpm --import https://maxandcheeses.github.io/linux-certwarden-pull/certwarden-pull.asc
+curl -fsSL https://maxandcheeses.github.io/linux-certwarden-pull/rpm/certwarden-pull.repo -o /etc/yum.repos.d/certwarden-pull.repo
+dnf install certwarden-pull
+```
+
+**openSUSE, SLES**
+```
+rpm --import https://maxandcheeses.github.io/linux-certwarden-pull/certwarden-pull.asc
+zypper addrepo https://maxandcheeses.github.io/linux-certwarden-pull/rpm/certwarden-pull.repo
+zypper install certwarden-pull
+```
+
+**Arch Linux, Manjaro**
+```
+curl -fsSL https://maxandcheeses.github.io/linux-certwarden-pull/certwarden-pull.asc | pacman-key --add -
+pacman-key --lsign-key EC3AD9EF03D5134AA8B63624153A93B1BE59C6DC
+printf '\n[certwarden-pull]\nServer = https://maxandcheeses.github.io/linux-certwarden-pull/arch\n' >> /etc/pacman.conf
+pacman -Sy certwarden-pull
+```
+
+**Alpine Linux** (also `rc-update add crond && rc-service crond start` for the schedule)
+```
+wget -qO /etc/apk/keys/certwarden-pull.rsa.pub https://maxandcheeses.github.io/linux-certwarden-pull/alpine/certwarden-pull.rsa.pub
+echo "https://maxandcheeses.github.io/linux-certwarden-pull/alpine" >> /etc/apk/repositories
+apk add certwarden-pull
+```
+
+### From a downloaded package
+
+The [releases](https://github.com/maxandcheeses/linux-certwarden-pull/releases) have every package. Each one is
+`all`/`noarch`/`any`, so there is one per format, not one per CPU.
 
 | Distro | Package | Install |
 |---|---|---|
 | Debian, Ubuntu, Raspberry Pi OS, Proxmox VE | `certwarden-pull_<v>_all.deb` | `apt install ./certwarden-pull_<v>_all.deb` |
 | Fedora, RHEL, Alma, Rocky | `certwarden-pull-<v>-1.noarch.rpm` | `dnf install ./certwarden-pull-<v>-1.noarch.rpm` |
-| openSUSE | `certwarden-pull-<v>-1.noarch.rpm` | `zypper install --allow-unsigned-rpm ./certwarden-pull-<v>-1.noarch.rpm` |
+| openSUSE | `certwarden-pull-<v>-1.noarch.rpm` | `zypper install ./certwarden-pull-<v>-1.noarch.rpm` |
 | Arch, Manjaro | `certwarden-pull-<v>-1-any.pkg.tar.zst` | `pacman -U ./certwarden-pull-<v>-1-any.pkg.tar.zst` |
-| Alpine, Gentoo, Void, anything else | `certwarden-pull-<v>.tar.gz` | unpack, then `./install.sh` (installs to `/usr/local`) |
+| Alpine | `certwarden-pull-<v>-r0.apk` | `apk add --allow-untrusted ./certwarden-pull-<v>-r0.apk` |
+| Gentoo, Void, anything else | `certwarden-pull-<v>.tar.gz` | unpack, then `./install.sh` (installs to `/usr/local`) |
 
-Alpine first needs `apk add bash curl openssl ca-certificates`. It schedules with BusyBox `crond`, so
-enable that with `rc-update add crond`.
+The rpm and Arch packages are signed with the key above. For the tarball you need `bash`, `curl`, `openssl` and `flock`.
 
 Then configure it:
 
@@ -153,13 +197,16 @@ install finds the existing config, sees `pvenode`, and adds `TARGET=proxmox`. Yo
 
 ## Remove
 
-| | Remove (keeps settings) | Remove settings too |
+| | Remove | |
 |---|---|---|
-| deb | `apt remove certwarden-pull` | `apt purge certwarden-pull` |
-| rpm / Arch | `dnf remove` / `pacman -R` | then `rm -rf /etc/certwarden-pull /var/log/certwarden-pull.log` |
-| tarball | `./install.sh uninstall` | `./install.sh uninstall --purge` |
+| deb | `apt purge certwarden-pull` | `apt remove` keeps the settings (Debian's convention) |
+| rpm | `dnf remove` / `zypper remove certwarden-pull` | |
+| Arch | `pacman -R certwarden-pull` | |
+| Alpine | `apk del certwarden-pull` | |
+| tarball | `./install.sh uninstall --purge` | without `--purge` it keeps the settings |
 
-Removing turns off the schedule. The installed certificate stays in place.
+Removing turns off the schedule and deletes `/etc/certwarden-pull` (settings and API keys) and the log. The
+installed certificate stays in place.
 
 ## Build and test
 
@@ -167,17 +214,21 @@ Removing turns off the schedule. The installed certificate stays in place.
 ./build.sh                 # dist/: tarball and .deb anywhere (Python fallback for dpkg-deb), plus .rpm/.pkg.tar.zst if rpmbuild/makepkg exist
 tests/smoke/run.sh         # Docker: every distro below against a mock Cert Warden
 tests/smoke/run.sh alpine fedora    # just these
+tests/repo/run.sh          # Docker: signed repositories (throwaway keys), installed on every distro
 ```
 
 The smoke test builds each distro's native package inside that distro's container and installs it with its
-package manager (Alpine uses the tarball and `install.sh`). It then runs the tool against a mock Cert Warden:
+package manager. `tarball` tests `install.sh` on Alpine. It then runs the tool against a mock Cert Warden:
 install, renewal, rollback, refused certificates, API errors, IP pinning, the Proxmox target, both
 schedulers, keys read from stdin and removal. The distros tested are Debian, Ubuntu, Fedora, AlmaLinux,
-openSUSE Leap, Arch and Alpine. CI runs them on x86_64 and arm64 runners. Arch is x86_64 only, because
+openSUSE Leap, Arch and Alpine. The repository test builds the signed apt, rpm, pacman and apk repositories
+with throwaway keys and installs from them on each distro, using the steps above. CI runs them on x86_64 and arm64 runners. Arch is x86_64 only, because
 there is no official arm64 Arch image.
 
 Releases: bump `VERSION`, add a `changelog` entry, push, then push the tag `v<version>`. GitHub Actions
-builds every package and publishes them with `SHA256SUMS`.
+builds and signs every package, publishes them with `SHA256SUMS`, and updates the repositories on GitHub
+Pages. It needs two repository secrets: `SIGNING_KEY` (the GnuPG private key) and `APK_SIGNING_KEY` (the
+Alpine RSA private key).
 
 ## License
 

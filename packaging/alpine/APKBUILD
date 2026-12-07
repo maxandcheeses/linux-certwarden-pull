@@ -1,0 +1,18 @@
+# Maintainer: Maxwell Luong <164303325+maxandcheeses@users.noreply.github.com>
+# Built by ./build.sh apk (needs abuild), which puts the source tarball next to this file.
+pkgname=certwarden-pull
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Pull this host's TLS certificate from Cert Warden"
+url="https://github.com/maxandcheeses/linux-certwarden-pull"
+arch="noarch"
+license="GPL-3.0-or-later"
+depends="bash curl openssl ca-certificates"
+subpackages="$pkgname-doc"
+install="$pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall $pkgname.post-deinstall"
+source="$pkgname-$pkgver.tar.gz"
+options="!check"
+
+package() {
+	./install.sh --destdir "$pkgdir" --prefix /usr --no-hooks
+}

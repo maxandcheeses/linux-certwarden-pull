@@ -1,7 +1,7 @@
 Package: certwarden-pull
 Version: @VERSION@
 Architecture: all
-Maintainer: Maxwell Luong <dev@allthingsengineering.io>
+Maintainer: Maxwell Luong <164303325+maxandcheeses@users.noreply.github.com>
 Depends: curl, openssl, ca-certificates
 Recommends: systemd | cron
 Section: admin

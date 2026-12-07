@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cert Warden Pull: package repositories</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }
+  pre { background: #f6f8fa; padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; font-size: 14px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h2 { margin-top: 2rem; border-bottom: 1px solid #d0d7de; padding-bottom: .3rem; }
+  @media (prefers-color-scheme: dark) { body { background: #0d1117; color: #e6edf3; } pre { background: #161b22; } h2 { border-color: #30363d; } a { color: #4493f8; } }
+</style>
+</head>
+<body>
+<h1>Cert Warden Pull: package repositories</h1>
+<p>Signed repositories for <a href="https://github.com/maxandcheeses/linux-certwarden-pull">certwarden-pull</a> @VERSION@.
+The package has no compiled code, so it is the same on x86_64, arm64, armhf and every other architecture.
+Signing key fingerprint: <code>@FPR@</code>
+(<a href="certwarden-pull.asc">certwarden-pull.asc</a>). Run every command as root.</p>
+
+<h2>Debian, Ubuntu, Raspberry Pi OS, Proxmox VE</h2>
+<pre><code>install -d -m 755 /etc/apt/keyrings
+curl -fsSL @BASE@/certwarden-pull.gpg -o /etc/apt/keyrings/certwarden-pull.gpg
+echo "deb [signed-by=/etc/apt/keyrings/certwarden-pull.gpg] @BASE@/deb ./" &gt; /etc/apt/sources.list.d/certwarden-pull.list
+apt update &amp;&amp; apt install certwarden-pull</code></pre>
+
+<h2>Fedora, RHEL, AlmaLinux, Rocky Linux</h2>
+<pre><code>rpm --import @BASE@/certwarden-pull.asc
+curl -fsSL @BASE@/rpm/certwarden-pull.repo -o /etc/yum.repos.d/certwarden-pull.repo
+dnf install certwarden-pull</code></pre>
+
+<h2>openSUSE, SLES</h2>
+<pre><code>rpm --import @BASE@/certwarden-pull.asc
+zypper addrepo @BASE@/rpm/certwarden-pull.repo
+zypper install certwarden-pull</code></pre>
+
+<h2>Arch Linux, Manjaro</h2>
+<pre><code>curl -fsSL @BASE@/certwarden-pull.asc | pacman-key --add -
+pacman-key --lsign-key @FPR@
+printf '\n[certwarden-pull]\nServer = @BASE@/arch\n' &gt;&gt; /etc/pacman.conf
+pacman -Sy certwarden-pull</code></pre>
+
+<h2>Alpine Linux</h2>
+<pre><code>wget -qO /etc/apk/keys/certwarden-pull.rsa.pub @BASE@/alpine/certwarden-pull.rsa.pub
+echo "@BASE@/alpine" &gt;&gt; /etc/apk/repositories
+apk add certwarden-pull</code></pre>
+
+<p>Then run <code>certwarden-pull setup</code>. Updates arrive with the system's normal package updates.
+For other distros, use the tarball from the <a href="https://github.com/maxandcheeses/linux-certwarden-pull/releases">releases</a>.</p>
+</body>
+</html>

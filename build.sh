@@ -6,6 +6,7 @@
 #     deb   certwarden-pull_<v>_all.deb         Debian, Ubuntu, Raspberry Pi OS, Proxmox VE (dpkg-deb, or Python)
 #     rpm   certwarden-pull-<v>-1.noarch.rpm    Fedora, RHEL/Alma/Rocky, openSUSE (needs rpmbuild)
 #     arch  certwarden-pull-<v>-1-any.pkg.tar.* Arch, Manjaro (needs makepkg, as non-root)
+#     apk   certwarden-pull-<v>-r0.apk          Alpine (needs abuild; signed with $APK_KEY, else a throwaway key)
 set -euo pipefail
 cd "$(dirname "$0")"
 NAME=certwarden-pull
@@ -117,15 +118,33 @@ build_arch() {
   echo "built dist/$(cd "$OUT" && find . -name "$NAME-$VERSION-*-any.pkg.tar.*" | sed 's|^\./||' | head -n 1)"
 }
 
+build_apk() {
+  local d=$STAGE/apk/certwarden repo=$STAGE/apk/out key=${APK_KEY:-}
+  [ -f "$OUT/$NAME-$VERSION.tar.gz" ] || build_tar
+  mkdir -p "$d" "$repo"
+  sed "s/@VERSION@/$VERSION/" packaging/alpine/APKBUILD > "$d/APKBUILD"
+  cp packaging/alpine/$NAME.* "$OUT/$NAME-$VERSION.tar.gz" "$d/"
+  if [ -z "$key" ]; then   # unsigned for practical purposes: install with apk add --allow-untrusted
+    key=$STAGE/apk/throwaway.rsa
+    openssl genrsa -out "$key" 2048 2>/dev/null && openssl rsa -in "$key" -pubout -out "$key.pub" 2>/dev/null
+  fi
+  # abuild's last step indexes the local repo, which fails unless the key is in /etc/apk/keys: only the .apk files count.
+  (cd "$d" && export PACKAGER_PRIVKEY="$key" && abuild -F checksum >/dev/null && abuild -F -d -P "$repo" >"$STAGE/abuild.log" 2>&1) || true
+  if [ -z "$(find "$repo" -name "$NAME-$VERSION-r0.apk")" ]; then cat "$STAGE/abuild.log" >&2; echo "apk: abuild failed" >&2; return 1; fi
+  find "$repo" -name "*.apk" -exec cp {} "$OUT/" ';'
+  echo "built dist/$NAME-$VERSION-r0.apk"
+}
+
 targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(all)
 for t in "${targets[@]}"; do
   case $t in
-    tar|deb|rpm|arch) "build_$t" ;;
+    tar|deb|rpm|arch|apk) "build_$t" ;;
     all)
       build_tar; build_deb
       if command -v rpmbuild >/dev/null; then build_rpm; else echo "skipped rpm (no rpmbuild)"; fi
-      if command -v makepkg >/dev/null && [ "$(id -u)" != 0 ]; then build_arch; else echo "skipped arch (no makepkg, or root)"; fi ;;
-    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+      if command -v makepkg >/dev/null && [ "$(id -u)" != 0 ]; then build_arch; else echo "skipped arch (no makepkg, or root)"; fi
+      if command -v abuild >/dev/null; then build_apk; else echo "skipped apk (no abuild)"; fi ;;
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
   esac
 done
 (cd "$OUT" && rm -f SHA256SUMS && { sha256sum -- * 2>/dev/null || shasum -a 256 -- *; } > "$STAGE/sums" && mv "$STAGE/sums" SHA256SUMS)

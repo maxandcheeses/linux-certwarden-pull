@@ -1,0 +1,4 @@
+#!/bin/sh
+# Delete the settings (with API keys), schedule and log. The installed certificate stays.
+rm -rf /etc/certwarden-pull /etc/systemd/system/certwarden-pull.timer.d /etc/cron.d/certwarden-pull
+rm -f /var/log/certwarden-pull.log /var/log/certwarden-pull.log.tmp

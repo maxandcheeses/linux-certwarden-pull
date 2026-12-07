@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs in the distro container after setup.sh installed the package (PKG=deb|rpm|arch|tar). Configures it with
+# Runs in the distro container after setup.sh installed the package (PKG=deb|rpm|arch|apk|tar). Configures it with
 # `certwarden-pull config set` and pulls from the mock Cert Warden at certwarden.test:4055. A local
 # `openssl s_server` stands in for the service using the certificate, so RELOAD_COMMAND and VERIFY_PORT are
 # real. pvenode, systemctl and systemd-analyze are stubs (setup.sh) that record their calls in /smoke-app.
@@ -197,17 +197,19 @@ check "log: has the installs and the refusals" test "$(grep -c -e installed -e R
 check "non-root: refused" has "$(as_nobody "$(command -v $NAME)" run 2>&1)" "must be run as root"
 kill "$(cat $APP/server.pid)" 2>/dev/null
 case $PKG in
-  deb) dpkg --purge $NAME >/dev/null 2>&1 ;;
+  deb) apt-get -qq remove -y $NAME >/dev/null 2>&1 ;;
   rpm) rpm -e $NAME >/dev/null 2>&1 ;;
   arch) pacman -R --noconfirm $NAME >/dev/null 2>&1 ;;
-  tar) sh /tmp/unpacked/$NAME-*/install.sh uninstall --purge >/dev/null 2>&1 ;;
+  apk) apk del -q $NAME >/dev/null 2>&1 ;;
+  tar) sh /tmp/unpacked/$NAME-*/install.sh uninstall >/dev/null 2>&1 ;;
 esac
 check "removed ($PKG): command gone" test -z "$(command -v $NAME)"
 check "removed: schedule gone" test -z "$(cron_entry)"
-case $PKG in
-  deb|tar) check "purged: config and log removed" test ! -e /etc/$NAME -a ! -e /var/log/$NAME.log ;;
-  *) check "removed: config kept" test -f /etc/$NAME/$NAME.conf ;;
-esac
+if [ "$PKG" = deb ] || [ "$PKG" = tar ]; then   # deb remove / plain uninstall keep the settings; purge deletes them
+  check "removed: config kept" test -f /etc/$NAME/$NAME.conf
+  if [ "$PKG" = deb ]; then dpkg --purge $NAME >/dev/null 2>&1; else sh /tmp/unpacked/$NAME-*/install.sh uninstall --purge >/dev/null 2>&1; fi
+fi
+check "removed/purged: config and log deleted" test ! -e /etc/$NAME -a ! -e /var/log/$NAME.log
 check "removed: installed cert kept" test -f $CERT
 
 echo "RESULT: $pass passed, $fail failed"

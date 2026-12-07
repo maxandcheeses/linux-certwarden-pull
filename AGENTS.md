@@ -11,7 +11,7 @@ names in step where they overlap. License: GPL-3.0-or-later.
 
 ```
 VERSION                          the version (YYYY.MM.DD[.N]); build.sh, install.sh and CI read it
-build.sh                         dist/: tar, deb (dpkg-deb or Python), rpm (rpmbuild), arch (makepkg, non-root)
+build.sh                         dist/: tar, deb (dpkg-deb or Python), rpm (rpmbuild), arch (makepkg, non-root), apk (abuild)
 install.sh                       the one place that knows install paths: tarball installs, and every package
                                  (--destdir --prefix /usr --no-hooks)
 src/certwarden-pull              the tool (bash): run/test/status/setup/config/install-files/log/apply-schedule
@@ -20,15 +20,20 @@ src/certwarden-pull.8            man page (gzipped by install.sh)
 packaging/deb/                   control (@VERSION@), postinst/prerm/postrm (POSIX sh), copyright
 packaging/rpm/certwarden-pull.spec
 packaging/arch/PKGBUILD, certwarden-pull.install
+packaging/alpine/APKBUILD + install scripts
+packaging/repo/make-repo.sh      signed repository per format (apt flat repo, rpm-md, pacman db, apk index)
+packaging/repo/keys/             PUBLIC signing keys + fingerprint (private keys: repo secrets only)
+packaging/repo/index.html        the GitHub Pages landing page (@BASE@ @FPR@ @VERSION@)
 changelog                        Debian changelog format, newest first (also the release notes)
 tests/smoke/                     multi-distro smoke test against a mock Cert Warden (Docker), see below
+tests/repo/                      signed-repository test: build, sign (throwaway keys), serve, install per distro
 ```
 
 Runtime files on the host:
 
 | Path | What |
 |---|---|
-| `/etc/certwarden-pull/certwarden-pull.conf` | settings incl. API keys (dir 700, file 600). Not a conffile: written by the tool. deb purge / `install.sh uninstall --purge` delete it |
+| `/etc/certwarden-pull/certwarden-pull.conf` | settings incl. API keys (dir 700, file 600). Not a conffile: written by the tool. Removing the rpm/Arch/apk package deletes it, as do deb purge and `install.sh uninstall --purge` |
 | `/etc/systemd/system/certwarden-pull.timer.d/schedule.conf` | systemd schedule (`apply-schedule`) |
 | `/etc/cron.d/certwarden-pull`, or a line marked `# certwarden-pull-managed` in `/etc/crontabs/root` | cron schedule (`apply-schedule`) |
 | `/var/log/certwarden-pull.log` | the tool's log (last 1000 lines) |
@@ -87,7 +92,9 @@ until the config is complete.
 
 ### Packaging
 - Every format calls `install.sh`, and the maintainer scripts call `certwarden-pull _post-install` /
-  `_pre-remove`, so the logic lives in one place. Deb `postrm purge` is inline (the binary is gone by then).
+  `_pre-remove`, so the logic lives in one place. Deleting the settings happens after the binary is gone, so it
+  is inline in each format: deb `postrm purge`, rpm `%postun` (erase only, `$1 = 0`), Arch `post_remove`, apk
+  `post-deinstall`. The deb keeps settings on `remove`, as Debian expects.
 - `_post-install` upgrades a config from the Proxmox-only package: no `TARGET=` line plus `pvenode` present
   appends `TARGET="proxmox"`.
 - Don't list Essential packages (`bash`, `util-linux`, ...) in the deb's `Depends`, because lintian errors on
@@ -96,23 +103,34 @@ until the config is complete.
 
 ## Smoke test (mock Cert Warden)
 
-`tests/smoke/run.sh [distro ...]` (Docker). The distros are debian, ubuntu, fedora, alma, opensuse, arch and
-alpine. Arch is skipped off x86_64 unless `SMOKE_PLATFORM=linux/amd64`, which runs it emulated.
+`tests/smoke/run.sh [distro ...]` (Docker). Arch is skipped off x86_64 unless `SMOKE_PLATFORM=linux/amd64`, which runs it emulated.
 - `mock-certwarden.py` and `gen-certs.sh` are copies from the sibling repos. Keep them identical there.
 - `setup.sh` (POSIX sh) runs in a fresh container of the distro. It stubs `pvenode`/`systemctl`/`systemd-analyze`,
   builds that distro's own package with `build.sh`, installs it with the distro's package manager (Alpine:
   tarball + `install.sh`), then runs `checks.sh`.
+- Distros: debian, ubuntu, fedora, alma, opensuse, arch, alpine (native apk), and tarball (`install.sh` on Alpine).
 - `checks.sh` uses a local `openssl s_server` on 8443 as the service, so reload and `VERIFY_PORT` are real. It
   covers stdin keys, install, unchanged, renewal, rollback, post command, bundle/owner/mode, refused certs,
   HTTP 401/404, untrusted TLS, IP pinning, bad settings, `install-files`, the proxmox target, both schedulers,
   non-root and removal. Each distro must end `RESULT: N passed, 0 failed`.
 
+## Package repositories (GitHub Pages)
+
+`release.yml` builds each format in its own distro, signs it, and turns it into a repository with
+`make-repo.sh`. The `publish` job merges them with the public keys and `index.html` and deploys to
+<https://maxandcheeses.github.io/linux-certwarden-pull/>. Only the newest version is kept. deb, rpm and Arch use
+the GnuPG key (secret `SIGNING_KEY`, fingerprint in `packaging/repo/keys/fingerprint`). Alpine uses an RSA key
+(secret `APK_SIGNING_KEY`) whose file must be named `certwarden-pull.rsa`, because that name is the key name in
+every signature. Never commit a private key. `tests/repo/run.sh` checks the whole chain with throwaway keys and
+the README's install steps. Keep the README, `index.html` and `tests/repo/client.sh` in step.
+
 ## Checks before finishing
 
 ```bash
-shellcheck build.sh install.sh .github/scripts/check-version.sh src/certwarden-pull packaging/deb/{postinst,prerm,postrm} tests/smoke/*.sh
+shellcheck build.sh install.sh .github/scripts/check-version.sh src/certwarden-pull packaging/deb/{postinst,prerm,postrm} packaging/alpine/certwarden-pull.* packaging/repo/make-repo.sh tests/smoke/*.sh tests/repo/*.sh
 ./build.sh
 tests/smoke/run.sh            # all distros; must all end "0 failed"
+tests/repo/run.sh             # signed repos install on every distro
 # lintian runs in CI (debian:trixie) with --fail-on error
 ```
 
@@ -120,7 +138,7 @@ tests/smoke/run.sh            # all distros; must all end "0 failed"
 
 Dated versions: `YYYY.MM.DD`, then `.1`, `.2` for more releases the same day. Bump `VERSION` and add a
 `changelog` entry together (CI checks they agree). `dist/` is gitignored. Push the tag `v<version>`, and
-`release.yml` runs the smoke matrix, builds the deb (lintian), rpm (Fedora) and Arch packages and the tarball,
-then publishes them with `SHA256SUMS`. A manual run is a dry run. Never force-push or move tags. If a release
+`release.yml` runs the smoke matrix and the repository test, then builds and signs the deb (lintian), rpm, Arch and
+apk packages and the tarball, publishes them with `SHA256SUMS`, and deploys the repositories to Pages. A manual run is a dry run. Never force-push or move tags. If a release
 fails, fix it and release the next `.N`. CI's shellcheck may be older than a local one, and flags
 `A && B || C` (SC2015): use `if`.
